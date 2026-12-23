@@ -1,0 +1,42 @@
+name: Windows build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: >
+          python -m pip install numpy==2.4.3 opencv-python==4.13.0.92 pillow==12.1.1
+          matplotlib==3.10.8 scipy==1.17.1 scikit-image==0.26.0 pydicom==2.4.4
+          pylinac==3.41.0 pyinstaller==6.19.0 pyinstaller-hooks-contrib==2026.3 pytest
+      - name: Test
+        # The real_image tests need sample images that are not in the repository.
+        run: python -m pytest -q tests -k "not real_image"
+      - name: Build
+        run: pyinstaller --noconfirm --clean StarshotAnalyzer.spec
+      - name: Check that the app starts
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/smoke"
+          $app = Start-Process dist/StarshotAnalyzer.exe -WorkingDirectory $dir -PassThru
+          Start-Sleep -Seconds 25
+          if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
+          if (-not (Test-Path "$dir/config.ini")) { throw "App did not finish starting" }
+          taskkill /F /T /PID $app.Id
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StarshotAnalyzer-windows
+          path: dist/StarshotAnalyzer.exe
+          if-no-files-found: error
