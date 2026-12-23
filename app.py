@@ -27,6 +27,7 @@ class ApplicationController:
         self.dr_coords: Optional[tuple] = None
         self.merged_image: Optional[Image.Image] = None
         self._is_closing = False
+        self._connection_state = "disconnected"
 
     def run(self):
         """Run the application's main loop."""
@@ -65,10 +66,26 @@ class ApplicationController:
         self.video_stream = VideoStreamService(video_source=stream_url, callback=self.on_frame_received)
         self.video_stream.start()
 
-        if self.video_stream.is_alive():
-            self.log(f"Connected to {self.config.network.ip_address_app}")
+        self._connection_state = "connecting"
+        self.log(f"Connecting to {self.config.network.ip_address_app}...")
+
+    def refresh_connection_state(self) -> str:
+        """Return "connected", "connecting" or "disconnected", logging any change."""
+        if self.video_stream is None or not self.video_stream.is_alive():
+            state = "disconnected"
+        elif self.video_stream.is_camera_online():
+            state = "connected"
         else:
-            self.log(f"Failed to connect to {self.config.network.ip_address_app}")
+            state = "connecting"
+
+        if state != self._connection_state:
+            self._connection_state = state
+            self.log({
+                "connected": "Camera connected.",
+                "connecting": "Camera connection lost. Reconnecting...",
+                "disconnected": "Camera not reachable. Disconnected.",
+            }[state])
+        return state
 
     def on_frame_received(self, frame: np.ndarray):
         """Callback for the video stream service."""
@@ -88,6 +105,20 @@ class ApplicationController:
 
         self.root.after(0, update_stream_image)
 
+    def _save_frame(self, filepath: str, frame: np.ndarray, description: str) -> bool:
+        """Write a frame to disk and log whether it was really saved."""
+        try:
+            saved = cv2.imwrite(filepath, frame)
+        except cv2.error as e:
+            self.log(f"Error saving {description} image: {e}")
+            return False
+
+        if saved:
+            self.log(f"Saved {description} image to {filepath}")
+        else:
+            self.log(f"Error saving {description} image: could not write {filepath}")
+        return saved
+
     def capture_image(self, image_type: str) -> Optional[str]:
         """Capture the current frame and save it to a file."""
         if not (self.video_stream and self.video_stream.is_camera_online()):
@@ -105,19 +136,16 @@ class ApplicationController:
             initialfile=filename,
             filetypes=[("JPEG files", "*.jpg")],
         )
-        if filepath:
-            try:
-                cv2.imwrite(filepath, frame)
-                self.log(f"Saved {image_type} image to {filepath}")
-                return filepath
-            except Exception as e:
-                self.log(f"Error saving image: {e}")
+        if filepath and self._save_frame(filepath, frame, image_type):
+            return filepath
         return None
 
     def capture_laser(self):
         """Capture and process the laser image."""
         filepath = self.capture_image("Laser")
         if filepath:
+            self.laser_coords = None
+            self.root.clear_results()
             try:
                 self.laser_coords = self.analysis_service.detect_laser_isocenter(filepath)
                 self.log(f"Laser isocenter detected at: {self.laser_coords[0]:.2f}, {self.laser_coords[1]:.2f}")
@@ -128,6 +156,8 @@ class ApplicationController:
         """Capture and process the DR image."""
         filepath = self.capture_image("DR")
         if filepath:
+            self.dr_coords = None
+            self.root.clear_results()
             try:
                 self.dr_coords = self.analysis_service.detect_dr_center(filepath)
                 self.log(f"DR center detected at: {self.dr_coords}")
@@ -141,6 +171,8 @@ class ApplicationController:
             filetypes=[("JPEG files", "*.jpg"), ("PNG files", "*.png"), ("All files", "*.*")]
         )
         if filepath:
+            self.laser_coords = None
+            self.root.clear_results()
             try:
                 self.laser_coords = self.analysis_service.detect_laser_isocenter(filepath)
                 self.log(f"Loaded Laser isocenter from file: {self.laser_coords[0]:.2f}, {self.laser_coords[1]:.2f}")
@@ -154,6 +186,8 @@ class ApplicationController:
             filetypes=[("JPEG files", "*.jpg"), ("PNG files", "*.png"), ("All files", "*.*")]
         )
         if filepath:
+            self.dr_coords = None
+            self.root.clear_results()
             try:
                 self.dr_coords = self.analysis_service.detect_dr_center(filepath)
                 self.log(f"Loaded DR center from file: {self.dr_coords}")
@@ -162,11 +196,13 @@ class ApplicationController:
 
     def toggle_starline_capture(self):
         """Toggle the starline capture mode."""
-        if not (self.video_stream and self.video_stream.is_camera_online()):
+        capturing = self.video_stream is not None and self.video_stream.is_calculation_enabled()
+        # Stopping must stay possible after the camera drops out mid-capture.
+        if not capturing and not (self.video_stream and self.video_stream.is_camera_online()):
             self.log("Camera not connected.")
             return
 
-        if not self.video_stream.is_calculation_enabled():
+        if not capturing:
             self.video_stream.enable_calculation()
             self.video_stream.reset_calculation()
             self.root.btn_capture.config(text="Stop Capture")
@@ -184,11 +220,7 @@ class ApplicationController:
                     filetypes=[("JPEG files", "*.jpg")],
                 )
                 if filepath:
-                    try:
-                        cv2.imwrite(filepath, brightest_frame)
-                        self.log(f"Saved starline image to {filepath}")
-                    except Exception as e:
-                        self.log(f"Error saving starline image: {e}")
+                    self._save_frame(filepath, brightest_frame, "starline")
             else:
                 self.log("No brightest frame captured.")
 
@@ -201,6 +233,9 @@ class ApplicationController:
         if not filepaths:
             return
 
+        self.merged_image = None
+        self.root.clear_image_label(self.root.lbl_starshot)
+        self.root.clear_results()
         try:
             self.merged_image = self.analysis_service.merge_images(list(filepaths))
             self.root.update_image_label(self.root.lbl_starshot, self.root.frame_starshot, self.merged_image)
@@ -210,6 +245,7 @@ class ApplicationController:
 
     def analyze(self):
         """Run the final Starshot analysis."""
+        self.root.clear_results()
         if self.merged_image is None:
             self.log("No merged image available for analysis.")
             return
@@ -225,14 +261,25 @@ class ApplicationController:
                 self.merged_image, self.laser_coords, self.dr_coords
             )
 
+            verdicts = ", ".join(
+                f"{name} {'PASS' if results[key] else 'FAIL'}"
+                for name, key in (
+                    ("Wobble", "wobble_passed"), ("Laser", "laser_passed"), ("DR", "dr_passed")
+                )
+            )
             self.root.update_results(
-                f"{results['circle_diameter_mm']:.2f} mm",
+                f"{results['circle_radius_mm']:.2f} mm",
                 f"({results['laser_offset_mm'][0]:.2f}, {results['laser_offset_mm'][1]:.2f}) mm",
-                f"({results['dr_offset_mm'][0]:.2f}, {results['dr_offset_mm'][1]:.2f}) mm"
+                f"({results['dr_offset_mm'][0]:.2f}, {results['dr_offset_mm'][1]:.2f}) mm",
+                results['passed'],
+                verdicts,
             )
 
-            self.log(f"Analysis complete. Passed: {results['passed']}")
-            self.log(f"Min radius: {results['circle_diameter_mm']:.2f} mm")
+            self.log(f"Analysis complete. Passed: {results['passed']} ({verdicts})")
+            self.log(
+                f"Min radius: {results['circle_radius_mm']:.2f} mm "
+                f"(diameter {results['circle_diameter_mm']:.2f} mm)"
+            )
             self.log(f"Rad center: ({results['radiation_center'][0]:.2f}, {results['radiation_center'][1]:.2f})")
 
             analyzed_img = Image.open(results['analyzed_image_path'])

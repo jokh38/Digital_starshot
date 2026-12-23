@@ -70,6 +70,13 @@ DR_CENTER_BOX_SIZE = 4
 """Size in pixels of center marker box for visualization."""
 
 # =============================================================================
+# PASS/FAIL CRITERIA
+# =============================================================================
+
+OFFSET_TOLERANCE_MM = 1.0
+"""Laser and DR distances from the radiation center must be below this (mm)."""
+
+# =============================================================================
 # VALIDATION RANGES
 # =============================================================================
 

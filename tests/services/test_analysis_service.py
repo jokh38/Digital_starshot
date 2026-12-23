@@ -85,11 +85,66 @@ class TestAnalysisService(unittest.TestCase):
         results = self.service.analyze_starshot(merged_image, laser_coords, dr_coords)
 
         self.assertTrue(results["passed"])
+        self.assertAlmostEqual(results["circle_radius_mm"], 0.4)
         self.assertIn("analyzed_image_path", results)
 
         # Clean up the temporary file created by the service
         if os.path.exists(results["analyzed_image_path"]):
             os.remove(results["analyzed_image_path"])
+
+    @patch("src.services.analysis_service._load_starshot_class")
+    def test_analyze_starshot_offset_tolerance(self, mock_load_starshot):
+        """Laser and DR distances must each be below 1 mm (7.72 px)."""
+        data = mock_load_starshot.return_value.return_value.results_data.return_value
+        data.passed = True
+        data.circle_diameter_mm = 0.2
+        data.circle_center_x_y = (50, 50)
+
+        for laser, dr, laser_ok, dr_ok in (
+            ((57.0, 50.0), (50, 57), True, True),
+            ((58.0, 50.0), (50, 50), False, True),
+            ((50.0, 50.0), (50, 42), True, False),
+            ((56.0, 56.0), (50, 50), False, True),  # each axis < 1 mm, distance > 1 mm
+        ):
+            with self.subTest(laser=laser, dr=dr):
+                results = self.service.analyze_starshot(Image.new("RGB", (100, 100)), laser, dr)
+                os.remove(results["analyzed_image_path"])
+                self.assertEqual(results["laser_passed"], laser_ok)
+                self.assertEqual(results["dr_passed"], dr_ok)
+                self.assertEqual(results["passed"], laser_ok and dr_ok)
+
+    @patch("src.services.analysis_service._load_starshot_class")
+    def test_analyze_starshot_input_is_lossless(self, mock_load_starshot):
+        """pylinac must receive the merged pixels unchanged, including RGBA input."""
+        pixels = np.random.default_rng(0).integers(0, 256, (40, 40, 4), dtype=np.uint8)
+        seen = {}
+
+        def fake_starshot(path, **_kwargs):
+            seen["path"] = path
+            with Image.open(path) as img:
+                seen["pixels"] = np.array(img)
+            raise RuntimeError("stop here")
+
+        mock_load_starshot.return_value = fake_starshot
+        with self.assertRaisesRegex(RuntimeError, "stop here"):
+            self.service.analyze_starshot(Image.fromarray(pixels), (0.0, 0.0), (0, 0))
+
+        np.testing.assert_array_equal(seen["pixels"], pixels)
+        self.assertFalse(os.path.exists(seen["path"]))
+
+    def test_detect_laser_isocenter_uses_green_signal(self):
+        """A brighter white line must not distract from the green laser cross."""
+        pixels = np.zeros((400, 400, 3), dtype=np.uint8)
+        pixels[:, 178:183, 1] = 200
+        pixels[218:223, :, 1] = 200
+        pixels[:, 300:310] = 255
+        path = "test_laser.png"
+        Image.fromarray(pixels).save(path)
+        self.addCleanup(os.remove, path)
+
+        x, y = self.service.detect_laser_isocenter(path)
+        self.assertAlmostEqual(x, 180, delta=1)
+        self.assertAlmostEqual(y, 220, delta=1)
 
     @patch("src.services.analysis_service._load_starshot_class")
     def test_analyze_starshot_requires_pylinac(self, mock_load_starshot):

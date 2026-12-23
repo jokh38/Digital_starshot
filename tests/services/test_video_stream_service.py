@@ -302,6 +302,40 @@ class TestVideoStreamServiceBasic(unittest.TestCase):
         time.sleep(0.2)
 
 
+class TestVideoStreamServiceReconnect(unittest.TestCase):
+    """Tests for recovery after the stream drops."""
+
+    @patch('src.services.video_stream_service.RECONNECT_DELAY', 0.01)
+    @patch('src.services.video_stream_service.cv2.VideoCapture')
+    def test_reopens_dropped_stream(self, mock_capture_class):
+        """A capture that stops delivering frames is released and replaced."""
+        dead, live = MagicMock(), MagicMock()
+        dead.read.return_value = (False, None)
+        live.read.return_value = (True, np.zeros((10, 10, 3), dtype=np.uint8))
+        mock_capture_class.side_effect = [dead, live]
+
+        service = VideoStreamService(video_source='http://test:8000/stream.mjpg')
+        service.start()
+        self.addCleanup(service.stop)
+        time.sleep(0.3)
+
+        self.assertTrue(service.is_camera_online())
+        dead.release.assert_called()
+
+    @patch('src.services.video_stream_service.RECONNECT_TIMEOUT', 0.05)
+    @patch('src.services.video_stream_service.RECONNECT_DELAY', 0.01)
+    @patch('src.services.video_stream_service.cv2.VideoCapture')
+    def test_gives_up_after_timeout(self, mock_capture_class):
+        """The thread exits so the user can connect again."""
+        mock_capture_class.return_value.read.return_value = (False, None)
+
+        service = VideoStreamService(video_source='http://test:8000/stream.mjpg')
+        service.start()
+        service.join(timeout=2.0)
+
+        self.assertFalse(service.is_alive())
+
+
 class TestVideoStreamServiceStressConditions(unittest.TestCase):
     """Stress and edge case tests for VideoStreamService."""
 

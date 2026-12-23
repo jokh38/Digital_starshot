@@ -12,6 +12,13 @@ import numpy as np
 from typing import Optional, Callable
 
 
+RECONNECT_DELAY = 0.5
+"""Seconds to wait before reopening a stream that stopped delivering frames."""
+
+RECONNECT_TIMEOUT = 30.0
+"""Seconds without a frame after which the service gives up and exits."""
+
+
 class VideoStreamService(threading.Thread):
     """Thread-safe video streaming service.
 
@@ -47,7 +54,6 @@ class VideoStreamService(threading.Thread):
         self._state_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._brightness_lock = threading.Lock()
-        self._capture_lock = threading.Lock()
 
         # Shared state - camera connection
         self._camera_is_online = False
@@ -62,25 +68,25 @@ class VideoStreamService(threading.Thread):
         # Shared state - maximum brightness and brightest frame
         self._max_brightness = 0
         self._brightest_frame = None
-        self._capture = None
 
     def run(self) -> None:
         """Main thread execution loop.
 
         Continuously captures frames from the video source and processes them.
+        A stream that stops delivering frames is reopened until
+        RECONNECT_TIMEOUT expires; the thread then exits.
         All shared state updates are protected by appropriate locks.
         """
         cap = None
         try:
             # Open video capture
             cap = cv2.VideoCapture(self.video_source)
-            with self._capture_lock:
-                self._capture = cap
             if not cap.isOpened():
                 logging.warning(f"Failed to open video source: {self.video_source}")
                 return
 
             # Main capture loop
+            last_frame_time = time.monotonic()
             while not self._stop_event.is_set():
                 ret, frame = cap.read()
 
@@ -88,6 +94,8 @@ class VideoStreamService(threading.Thread):
                     break
 
                 if ret and frame is not None:
+                    last_frame_time = time.monotonic()
+
                     # Mark camera as online
                     with self._state_lock:
                         self._camera_is_online = True
@@ -111,8 +119,16 @@ class VideoStreamService(threading.Thread):
                     with self._state_lock:
                         self._camera_is_online = False
 
-                    logging.warning("No frame received from video source")
-                    time.sleep(0.5)  # Wait before retrying
+                    if time.monotonic() - last_frame_time > RECONNECT_TIMEOUT:
+                        logging.error("Video source lost; giving up")
+                        break
+
+                    logging.warning("No frame received from video source, reconnecting")
+                    if self._stop_event.wait(RECONNECT_DELAY):
+                        break
+                    # A capture whose stream ended never recovers, so reopen it.
+                    cap.release()
+                    cap = cv2.VideoCapture(self.video_source)
 
         except Exception as e:
             logging.error(f"VideoStreamService error: {e}")
@@ -125,9 +141,6 @@ class VideoStreamService(threading.Thread):
             if cap is not None:
                 try:
                     cap.release()
-                    with self._capture_lock:
-                        if self._capture is cap:
-                            self._capture = None
                     logging.info("Video capture released successfully")
                 except Exception as e:
                     logging.error(f"Error releasing video capture: {e}")
@@ -259,16 +272,8 @@ class VideoStreamService(threading.Thread):
 
         self.callback = None
 
-        with self._capture_lock:
-            if self._capture is not None:
-                try:
-                    self._capture.release()
-                except Exception as e:
-                    logging.error(f"Error releasing video capture during stop: {e}")
-                finally:
-                    self._capture = None
-
-        # Wait for thread to finish
+        # Wait for the thread to finish. Only the thread releases the capture:
+        # releasing it here while read() is running crashes the process.
         if self.is_alive():
             self.join(timeout=self.thread_join_timeout)
             if self.is_alive():

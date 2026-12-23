@@ -8,12 +8,14 @@ interface for the UI or other clients.
 """
 
 import logging
+import math
 import tempfile
 import os
 from typing import List, Tuple
 from PIL import Image
 import numpy as np
 
+from src.domain.constants import OFFSET_TOLERANCE_MM
 from src.domain.image_operations import merge_images
 from src.domain.isocenter_detection import (
     detect_laser_isocenter,
@@ -27,8 +29,8 @@ def _load_starshot_class():
         from pylinac import Starshot
     except ImportError as exc:
         raise RuntimeError(
-            "Final Starshot analysis requires the optional 'pylinac' dependency. "
-            "Install it with 'python3 -m pip install pylinac' to use Analyze."
+            "Final Starshot analysis requires 'pylinac' and its dependencies, "
+            f"which could not be imported: {exc}"
         ) from exc
     return Starshot
 
@@ -96,8 +98,8 @@ class AnalysisService:
         """
         try:
             with Image.open(image_path) as img:
-                grayscale_img = img.convert("L")
-                image_array = np.array(grayscale_img)
+                # Keep color: the detector isolates the green laser signal.
+                image_array = np.array(img.convert("L" if img.mode == "L" else "RGB"))
                 x, y = detect_laser_isocenter(image_array)
                 self._logger.info(f"Detected laser isocenter at ({x:.2f}, {y:.2f})")
                 return x, y
@@ -141,16 +143,18 @@ class AnalysisService:
             dr_coords: The (x, y) coordinates of the DR center.
 
         Returns:
-            A dictionary containing the analysis results.
+            A dictionary containing the analysis results. "passed" requires the
+            wobble circle, the laser offset and the DR offset to all pass.
         """
         dpmm = 231.5 / 30  # pixels per mm
         dpi = dpmm * 25.4
 
-        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp_file:
-            merged_image.save(tmp_file.name)
+        # PNG is lossless; JPEG artifacts shift the measured wobble.
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_file:
             tmp_path = tmp_file.name
 
         try:
+            merged_image.save(tmp_path)
             Starshot = _load_starshot_class()
             star = Starshot(tmp_path, dpi=dpi, sid=1000)
             star.analyze()
@@ -168,6 +172,10 @@ class AnalysisService:
                 (dr_coords[1] - star_center[1]) / dpmm,
             )
 
+            wobble_passed = results_data.passed
+            laser_passed = math.hypot(*laser_offset) < OFFSET_TOLERANCE_MM
+            dr_passed = math.hypot(*dr_offset) < OFFSET_TOLERANCE_MM
+
             # Save analyzed image to a temporary path
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as analyzed_file:
                 analyzed_path = analyzed_file.name
@@ -176,9 +184,13 @@ class AnalysisService:
 
 
             results = {
-                "passed": results_data.passed,
+                "passed": wobble_passed and laser_passed and dr_passed,
+                "wobble_passed": wobble_passed,
+                "laser_passed": laser_passed,
+                "dr_passed": dr_passed,
                 "tolerance": results_data.tolerance_mm,
                 "circle_diameter_mm": results_data.circle_diameter_mm,
+                "circle_radius_mm": results_data.circle_diameter_mm / 2,
                 "radiation_center": star_center,
                 "laser_offset_mm": laser_offset,
                 "dr_offset_mm": dr_offset,

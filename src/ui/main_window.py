@@ -46,16 +46,28 @@ class MainWindow(tk.Tk):
             return
 
         if self.controller:
-            camera_online = self.controller.video_stream is not None and self.controller.video_stream.is_alive()
+            connection = self.controller.refresh_connection_state()
+            camera_online = connection == "connected"
+            stream = self.controller.video_stream
+            capturing = stream is not None and stream.is_calculation_enabled()
             
             cam_state = tk.NORMAL if camera_online else tk.DISABLED
             self.btn_laser.config(state=cam_state)
             self.btn_dr.config(state=cam_state)
-            self.btn_capture.config(state=cam_state)
+            self.btn_capture.config(
+                state=tk.NORMAL if camera_online or capturing else tk.DISABLED,
+                text="Stop Capture" if capturing else "Capture Starline",
+            )
             self.cmb_angle.config(state="readonly" if camera_online else tk.DISABLED)
             
-            self.btn_connect.config(text="Camera Connected" if camera_online else "Connect Camera")
-            self.btn_connect.config(state=tk.DISABLED if camera_online else tk.NORMAL)
+            self.btn_connect.config(
+                text={
+                    "connected": "Camera Connected",
+                    "connecting": "Connecting...",
+                    "disconnected": "Connect Camera",
+                }[connection],
+                state=tk.NORMAL if connection == "disconnected" else tk.DISABLED,
+            )
 
             can_analyze = (self.controller.merged_image is not None and 
                            self.controller.laser_coords is not None and 
@@ -223,7 +235,7 @@ class MainWindow(tk.Tk):
         self.lbl_laser_val = ttk.Label(
             result_frame_left, text="--", style='Value.TLabel', anchor='w', justify='left'
         )
-        self.lbl_laser_val.grid(row=2, column=0, padx=20, pady=(8, 0), sticky='ew')
+        self.lbl_laser_val.grid(row=2, column=0, columnspan=2, padx=20, pady=(8, 0), sticky='ew')
         ttk.Label(result_frame_left, text="vs Laser Offset", style='SubHeader.TLabel', anchor='w').grid(
             row=3, column=0, padx=20, pady=(0, 10), sticky='ew'
         )
@@ -231,16 +243,41 @@ class MainWindow(tk.Tk):
         self.lbl_dr_val = ttk.Label(
             result_frame_left, text="--", style='Value.TLabel', anchor='w', justify='left'
         )
-        self.lbl_dr_val.grid(row=4, column=0, padx=20, pady=(8, 0), sticky='ew')
+        self.lbl_dr_val.grid(row=4, column=0, columnspan=2, padx=20, pady=(8, 0), sticky='ew')
         ttk.Label(result_frame_left, text="vs DR Offset", style='SubHeader.TLabel', anchor='w').grid(
             row=5, column=0, padx=20, pady=(0, 10), sticky='ew'
         )
 
-    def update_results(self, min_radius, vs_laser, vs_dr):
+        self.lbl_verdict = ttk.Label(result_frame_left, text="--", style='Header.TLabel', anchor='w')
+        self.lbl_verdict.grid(row=0, column=1, padx=20, pady=(15, 0), sticky='ew')
+        self.lbl_verdict_detail = ttk.Label(
+            result_frame_left, text="Result", style='SubHeader.TLabel', anchor='w'
+        )
+        self.lbl_verdict_detail.grid(row=1, column=1, padx=20, pady=(0, 10), sticky='ew')
+
+    def clear_results(self):
+        """Reset the results so values from earlier inputs are never shown."""
+        for label in (self.lbl_rad_val, self.lbl_laser_val, self.lbl_dr_val):
+            label.config(text="--")
+        self.lbl_verdict.config(text="--", foreground='#333333')
+        self.lbl_verdict_detail.config(text="Result")
+        self.clear_image_label(self.lbl_analyzed)
+
+    def clear_image_label(self, label: Label):
+        """Remove the image shown in a label."""
+        label.config(image="")
+        label.img_tk = None
+        label.original_image = None
+
+    def update_results(self, min_radius, vs_laser, vs_dr, passed, verdicts):
         """Update the result labels with analysis data."""
         self.lbl_rad_val.config(text=min_radius)
         self.lbl_laser_val.config(text=vs_laser)
         self.lbl_dr_val.config(text=vs_dr)
+        self.lbl_verdict.config(
+            text="PASS" if passed else "FAIL", foreground='#1a7f37' if passed else '#c62828'
+        )
+        self.lbl_verdict_detail.config(text=verdicts)
 
     def update_image_label(self, label: Label, frame: ttk.LabelFrame, pil_img: Image.Image):
         """Updates a label with a resized image."""
@@ -257,7 +294,7 @@ class MainWindow(tk.Tk):
 
     def _refresh_image_label(self, label: Label, frame: ttk.LabelFrame):
         """Resize and redraw the cached image for the current frame size."""
-        if not hasattr(label, "original_image"):
+        if getattr(label, "original_image", None) is None:
             return
 
         # Use a default size if the frame hasn't been rendered yet

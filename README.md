@@ -116,7 +116,7 @@ Or use the built-in Configuration Editor in the GUI application (Settings > Edit
 - Calculate minimum circle diameter
 - Compute offsets between radiation center, laser isocenter, and DR center
 - Visual analysis results with overlaid measurements
-- Pass/fail determination based on tolerance
+- Pass/fail determination: wobble circle diameter, laser offset and DR offset must each be below 1 mm
 
 ### Configuration Management
 - INI-based configuration file
